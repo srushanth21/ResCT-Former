@@ -46,25 +46,60 @@ class FocalLoss(nn.Module):
         return loss.mean()
 
 
+def lovasz_grad(gt_sorted):
+    """Computes gradient of the Lovasz extension w.r.t sorted errors"""
+    p = len(gt_sorted)
+    gts = gt_sorted.sum()
+    intersection = gts - gt_sorted.float().cumsum(0)
+    union = gts + (1 - gt_sorted).float().cumsum(0)
+    jaccard = 1. - intersection / union
+    if p > 1:
+        jaccard[1:p] = jaccard[1:p] - jaccard[0:-1]
+    return jaccard
+
+def lovasz_hinge(logits, targets):
+    """Binary Lovasz hinge loss for IoU optimization."""
+    logits = logits.contiguous().view(-1)
+    targets = targets.contiguous().view(-1)
+    
+    if len(targets) == 0:
+        return logits.sum() * 0.
+        
+    signs = 2. * targets.float() - 1.
+    errors = (1. - logits * signs)
+    errors_sorted, perm = torch.sort(errors, dim=0, descending=True)
+    perm = perm.data
+    gt_sorted = targets[perm]
+    grad = lovasz_grad(gt_sorted)
+    loss = torch.dot(F.relu(errors_sorted), grad)
+    return loss
+
+
 class BCEDiceLoss(nn.Module):
-    """Combined BCE + Dice + Focal Loss.
+    """Combined BCE + Dice + Focal + Lovasz Loss.
 
     - BCE: pixel-level cross entropy, provides stable gradients everywhere.
     - Dice: region-level overlap, handles class imbalance.
     - Focal: focuses on hard boundary pixels, prevents over-smooth predictions.
+    - Lovasz: directly optimizes the IoU metric.
     """
 
-    def __init__(self, bce_weight: float = 1.0, dice_weight: float = 1.0, focal_weight: float = 0.5):
+    def __init__(self, bce_weight: float = 1.0, dice_weight: float = 1.0, focal_weight: float = 0.5, lovasz_weight: float = 0.5):
         super().__init__()
         self.bce = nn.BCEWithLogitsLoss()
         self.focal = FocalLoss(alpha=0.25, gamma=2.0)
         self.bce_weight = float(bce_weight)
         self.dice_weight = float(dice_weight)
         self.focal_weight = float(focal_weight)
+        self.lovasz_weight = float(lovasz_weight)
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         bce = self.bce(logits, targets)
         d = dice_loss_from_logits(logits, targets)
         f = self.focal(logits, targets)
-        return self.bce_weight * bce + self.dice_weight * d + self.focal_weight * f
+        
+        # Calculate Lovasz loss. Using float32 to prevent overflow in sorting/cumsum
+        l = lovasz_hinge(logits.float(), targets.float())
+        
+        return self.bce_weight * bce + self.dice_weight * d + self.focal_weight * f + self.lovasz_weight * l
 

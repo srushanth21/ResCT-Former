@@ -10,7 +10,7 @@ class Config:
     batch_size: int = 8
     num_workers: int = 2
 
-    epochs: int = 50
+    epochs: int = 150
     lr: float = 3e-4
     weight_decay: float = 1e-4
     grad_clip_norm: float = 0.5

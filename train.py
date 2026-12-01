@@ -72,6 +72,13 @@ def main():
 
     parser.add_argument("--seed", type=int, default=Config().seed)
     parser.add_argument("--stop_epoch", type=int, default=0, help="Stop training exactly at this epoch to save time when reproducing.")
+    parser.add_argument("--accum_steps", type=int, default=2, help="Gradient accumulation steps. Effective batch = batch_size * accum_steps.")
+
+    # Loss weights (set dice/focal/lovasz to 0 for CE-only training)
+    parser.add_argument("--bce_weight", type=float, default=1.0, help="Weight for BCE loss.")
+    parser.add_argument("--dice_weight", type=float, default=1.0, help="Weight for Dice loss.")
+    parser.add_argument("--focal_weight", type=float, default=0.5, help="Weight for Focal loss.")
+    parser.add_argument("--lovasz_weight", type=float, default=0.5, help="Weight for Lovasz loss.")
 
     args = parser.parse_args()
 
@@ -82,7 +89,7 @@ def main():
             "A0": "A0_FullModel",
             "A1": "A1_NoCTA",
             "A2": "A2_NoPixelShuffle",
-            "A3": "A3_NoFocalLoss",
+            "A3": "A3_NoDeepSup",
             "A4": "A4_NoCEFF",
             # Legacy modes below
             "E0": "E0_baseline",
@@ -152,9 +159,21 @@ def main():
         exp_mode=args.exp_mode,
     ).to(device)
 
-    # Ablation A3: Disable Focal Loss
-    f_weight = 0.0 if args.exp_mode.upper() == "A3" else 0.5
-    criterion = BCEDiceLoss(focal_weight=f_weight)
+    use_deep_supervision = args.exp_mode.upper() != "A3"
+    criterion = BCEDiceLoss(
+        bce_weight=args.bce_weight,
+        dice_weight=args.dice_weight,
+        focal_weight=args.focal_weight,
+        lovasz_weight=args.lovasz_weight,
+    )
+    print(
+        f"Loss weights: BCE={args.bce_weight}, Dice={args.dice_weight}, "
+        f"Focal={args.focal_weight}, Lovasz={args.lovasz_weight}, DeepSup={use_deep_supervision}"
+    )
+
+    accum_steps = max(int(args.accum_steps), 1)
+    eff_batch = args.batch_size * accum_steps
+    print(f"Gradient Accumulation: {accum_steps} steps -> effective batch size = {eff_batch}")
 
     backbone_params = []
     other_params = []
@@ -303,13 +322,13 @@ def main():
 
         pbar = tqdm(train_loader, desc=f"train-{epoch:03d}", leave=False)
 
-        for batch in pbar:
+        optimizer.zero_grad(set_to_none=True)
+
+        for batch_idx, batch in enumerate(pbar):
 
             pre = batch["pre"].to(device, non_blocking=True)
             post = batch["post"].to(device, non_blocking=True)
             mask = batch["mask"].to(device, non_blocking=True)
-
-            optimizer.zero_grad(set_to_none=True)
 
             if hasattr(torch, "amp"):
                 autocast_ctx = torch.amp.autocast("cuda", enabled=use_amp)
@@ -321,14 +340,19 @@ def main():
                 logits, logits_f2, logits_f3 = model(pre, post)
 
                 loss_final = criterion(logits, mask)
-                loss_f2 = criterion(logits_f2, mask)
-                loss_f3 = criterion(logits_f3, mask)
-
-                seg_loss = loss_final + 0.4 * loss_f3 + 0.2 * loss_f2
+                if use_deep_supervision:
+                    loss_f2 = criterion(logits_f2, mask)
+                    loss_f3 = criterion(logits_f3, mask)
+                    seg_loss = loss_final + 0.4 * loss_f3 + 0.2 * loss_f2
+                else:
+                    seg_loss = loss_final
 
                 offset_reg = model.get_offset_reg_loss()
 
                 loss = seg_loss + float(args.lambda_offset) * offset_reg
+
+                # Scale loss by accumulation steps so gradients are averaged
+                loss = loss / accum_steps
 
             # NaN guard: skip this batch entirely if loss is NaN/Inf
             if not torch.isfinite(loss):
@@ -336,40 +360,23 @@ def main():
                 continue
 
             # -------------------------
-            # Backward
+            # Backward (accumulate gradients)
             # -------------------------
 
             if use_amp:
-
                 scaler.scale(loss).backward()
-
-                scaler.unscale_(optimizer)
-
-                # Check for NaN/Inf in gradients BEFORE stepping
-                grad_ok = True
-                for p in model.parameters():
-                    if p.grad is not None and not torch.isfinite(p.grad).all():
-                        grad_ok = False
-                        break
-
-                if not grad_ok:
-                    optimizer.zero_grad(set_to_none=True)
-                    scaler.update()
-                    continue
-
-                torch.nn.utils.clip_grad_norm_(
-                    model.parameters(),
-                    args.grad_clip_norm
-                )
-
-                scaler.step(optimizer)
-
-                scaler.update()
-
             else:
-
                 loss.backward()
 
+            # -------------------------
+            # Step optimizer every accum_steps batches (or at end of epoch)
+            # -------------------------
+            is_accum_step = ((batch_idx + 1) % accum_steps == 0) or (batch_idx + 1 == len(train_loader))
+
+            if is_accum_step:
+                if use_amp:
+                    scaler.unscale_(optimizer)
+
                 # Check for NaN/Inf in gradients BEFORE stepping
                 grad_ok = True
                 for p in model.parameters():
@@ -379,17 +386,24 @@ def main():
 
                 if not grad_ok:
                     optimizer.zero_grad(set_to_none=True)
-                    continue
+                    if use_amp:
+                        scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(),
+                        args.grad_clip_norm
+                    )
 
-                torch.nn.utils.clip_grad_norm_(
-                    model.parameters(),
-                    args.grad_clip_norm
-                )
+                    if use_amp:
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        optimizer.step()
 
-                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
 
             # -------------------------
-            # Metrics
+            # Metrics (use unscaled loss for logging)
             # -------------------------
 
             with torch.no_grad():
@@ -400,13 +414,13 @@ def main():
             bs = pre.size(0)
 
             train_tr.update(
-                loss.item(),
+                (loss.item() * accum_steps),  # log the unscaled loss
                 tp, fp, fn, tn,
                 bs
             )
 
             pbar.set_postfix({
-                "loss": f"{loss.item():.4f}",
+                "loss": f"{loss.item() * accum_steps:.4f}",
                 "iou": f"{iou:.4f}"
             })
 
@@ -467,11 +481,11 @@ def main():
             ckpt_recovery = torch.load(best_path, map_location=device, weights_only=False)
             model.load_state_dict(ckpt_recovery["model_state_dict"])
 
-            # Reset optimizer state to clear any corrupted momentum
-            optimizer = torch.optim.AdamW([
-                {"params": [p for n, p in model.named_parameters() if "backbone" in n], "lr": lr_now * 0.1},
-                {"params": [p for n, p in model.named_parameters() if "backbone" not in n], "lr": lr_now}
-            ], weight_decay=args.weight_decay)
+            # Reload optimizer and scheduler states to perfectly restore pre-crash conditions
+            if "optimizer_state_dict" in ckpt_recovery:
+                optimizer.load_state_dict(ckpt_recovery["optimizer_state_dict"])
+            if "scheduler_state_dict" in ckpt_recovery:
+                scheduler.load_state_dict(ckpt_recovery["scheduler_state_dict"])
 
             # Reset AMP scaler
             if hasattr(torch, "amp"):
@@ -489,13 +503,14 @@ def main():
         # Save Last Checkpoint
         # -------------------------
 
-        torch.save({
+        ckpt = {
             "epoch": epoch,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
             "best_iou": best_iou,
-        }, last_path)
+        }
+        torch.save(ckpt, last_path)
 
         # -------------------------
         # Save Best Checkpoint
@@ -505,13 +520,14 @@ def main():
 
             best_iou = val_iou
 
-            torch.save({
+            best_ckpt = {
                 "epoch": epoch,
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scheduler_state_dict": scheduler.state_dict(),
                 "best_iou": best_iou,
-            }, best_path)
+            }
+            torch.save(best_ckpt, best_path)
 
             best_str = f"saved_best_iou={best_iou:.4f}"
             print(best_str)

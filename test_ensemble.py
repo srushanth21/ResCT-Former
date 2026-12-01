@@ -9,12 +9,12 @@ from utils.metrics import MetricTracker
 from utils.train_utils import get_dataloaders, load_checkpoint
 from test_tta import get_tta_probabilities
 
-@torch.no_grad()
+@torch.inference_mode()
 def test_ensemble_tta(models_list, loader, device, thresholds=[0.4, 0.45, 0.5, 0.55, 0.6]):
     # We will keep a tracker for each threshold to find the optimal one
     trackers = {t: MetricTracker() for t in thresholds}
 
-    pbar = tqdm(loader, desc="Testing 5-Model TTA Ensemble", leave=False)
+    pbar = tqdm(loader, desc="Testing Ensemble TTA", leave=False)
     for i, batch in enumerate(pbar):
         pre = batch["pre"].to(device, non_blocking=True)
         post = batch["post"].to(device, non_blocking=True)
@@ -22,13 +22,14 @@ def test_ensemble_tta(models_list, loader, device, thresholds=[0.4, 0.45, 0.5, 0
 
         ensemble_prob_sum = 0
         
-        # Get TTA probabilities from each model
-        for model in models_list:
-            prob_avg = get_tta_probabilities(model, pre, post)
-            ensemble_prob_sum += prob_avg
+        with torch.amp.autocast("cuda"):
+            # Get TTA probabilities from each model
+            for model in models_list:
+                prob_avg = get_tta_probabilities(model, pre, post)
+                ensemble_prob_sum += prob_avg
             
-        # Average across the 5 models
-        final_ensemble_prob = ensemble_prob_sum / len(models_list)
+            # Average across the models
+            final_ensemble_prob = ensemble_prob_sum / len(models_list)
         
         # Calculate stats for each threshold
         for t in thresholds:
@@ -68,11 +69,10 @@ def main():
     )
 
     checkpoint_paths = [
-        "outputs/E0_baseline/best.ckpt",           # The 11-09 run (IoU: 83.94)
-        "outputs/E0_baseline/best_seed1337.ckpt",  # The 09-09 run (IoU: 84.26)
-        "outputs/E0_baseline/best_seed42.ckpt",    # The 10-09 run (IoU: 84.14)
-        "outputs/E0_baseline/best_seed164.ckpt",   # The 10-09 run (IoU: 84.08)
-        "outputs/E0_baseline/best_seed2026.ckpt"   # The 10-09 run (IoU: 83.85)
+        "outputs/E0_baseline/best_seed1010.ckpt",  # Val IoU: 84.58
+        "outputs/E0_baseline/best_seed1005.ckpt",  # Val IoU: 84.57
+        "outputs/E0_baseline/best_seed1337.ckpt",  # Val IoU: 84.26
+        "outputs/E0_baseline/best_seed77.ckpt",    # Val IoU: 84.14
     ]
     
     models_list = []

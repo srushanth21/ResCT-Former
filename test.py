@@ -11,7 +11,7 @@ from utils.metrics import MetricTracker, batch_metrics_from_logits, batch_counts
 from utils.train_utils import get_dataloaders, load_checkpoint, save_change_overlay
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def test(model, loader, criterion, device, save_vis_dir: str = "") -> MetricTracker:
     model.eval()
     tracker = MetricTracker()
@@ -20,13 +20,23 @@ def test(model, loader, criterion, device, save_vis_dir: str = "") -> MetricTrac
         os.makedirs(save_vis_dir, exist_ok=True)
 
     pbar = tqdm(loader, desc="test", leave=False)
+    
+    # Use torch.amp.autocast for faster FP16 inference
+    autocast_enabled = device.type == "cuda"
+    if hasattr(torch, "amp"):
+        autocast_ctx = torch.amp.autocast("cuda", enabled=autocast_enabled)
+    else:
+        autocast_ctx = torch.cuda.amp.autocast(enabled=autocast_enabled)
+        
     for i, batch in enumerate(pbar):
         pre = batch["pre"].to(device, non_blocking=True)
         post = batch["post"].to(device, non_blocking=True)
         mask = batch["mask"].to(device, non_blocking=True)
 
-        logits = model(pre, post)
-        loss = criterion(logits, mask)
+        with autocast_ctx:
+            logits = model(pre, post)
+            loss = criterion(logits, mask)
+            
         tp, fp, fn, tn = batch_counts_from_logits(logits, mask)
 
         bs = pre.size(0)
@@ -63,6 +73,10 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device={device}")
+
+    # Inference optimizations
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
 
     _, _, test_loader = get_dataloaders(
         dataset_root=args.dataset_root,

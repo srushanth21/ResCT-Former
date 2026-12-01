@@ -55,12 +55,12 @@ def load_checkpoint(path: str, model: torch.nn.Module, optimizer: Optional[torch
     
     # Check for new format
     if "model_state_dict" in ckpt:
-        model.load_state_dict(ckpt["model_state_dict"], strict=True)
+        model.load_state_dict(ckpt["model_state_dict"], strict=False)
         if optimizer is not None and "optimizer_state_dict" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
     # Check for old format
     elif "model" in ckpt:
-        model.load_state_dict(ckpt["model"], strict=True)
+        model.load_state_dict(ckpt["model"], strict=False)
         if optimizer is not None and "optimizer" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer"])
     # Assume raw state dict

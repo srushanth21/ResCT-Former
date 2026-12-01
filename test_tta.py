@@ -8,7 +8,7 @@ from models.model import AdaptiveScratchFormerCD
 from utils.metrics import MetricTracker
 from utils.train_utils import get_dataloaders, load_checkpoint
 
-@torch.no_grad()
+@torch.inference_mode()
 def get_tta_probabilities(model, pre, post):
     """
     Returns the averaged probabilities over 4 Test-Time Augmentations:
@@ -17,27 +17,29 @@ def get_tta_probabilities(model, pre, post):
     3. Vertical Flip
     4. Rotated 90 degrees
     """
-    # 1. Normal
-    logits_normal = model(pre, post)
-    prob_normal = torch.sigmoid(logits_normal)
-    
-    # 2. Horizontal Flip (dim=-1)
-    logits_h = model(torch.flip(pre, dims=[-1]), torch.flip(post, dims=[-1]))
-    prob_h = torch.flip(torch.sigmoid(logits_h), dims=[-1])
-    
-    # 3. Vertical Flip (dim=-2)
-    logits_v = model(torch.flip(pre, dims=[-2]), torch.flip(post, dims=[-2]))
-    prob_v = torch.flip(torch.sigmoid(logits_v), dims=[-2])
-    
-    # 4. Rotate 90 degrees
-    logits_rot = model(torch.rot90(pre, k=1, dims=[-2,-1]), torch.rot90(post, k=1, dims=[-2,-1]))
-    prob_rot = torch.rot90(torch.sigmoid(logits_rot), k=-1, dims=[-2,-1])
-    
-    # Average the probabilities
-    prob_avg = (prob_normal + prob_h + prob_v + prob_rot) / 4.0
+    with torch.amp.autocast("cuda"):
+        # 1. Normal
+        logits_normal = model(pre, post)
+        prob_normal = torch.sigmoid(logits_normal)
+        
+        # 2. Horizontal Flip (dim=-1)
+        logits_h = model(torch.flip(pre, dims=[-1]), torch.flip(post, dims=[-1]))
+        prob_h = torch.flip(torch.sigmoid(logits_h), dims=[-1])
+        
+        # 3. Vertical Flip (dim=-2)
+        logits_v = model(torch.flip(pre, dims=[-2]), torch.flip(post, dims=[-2]))
+        prob_v = torch.flip(torch.sigmoid(logits_v), dims=[-2])
+        
+        # 4. Rotate 90 degrees
+        logits_rot = model(torch.rot90(pre, k=1, dims=[-2,-1]), torch.rot90(post, k=1, dims=[-2,-1]))
+        prob_rot = torch.rot90(torch.sigmoid(logits_rot), k=-1, dims=[-2,-1])
+        
+        # Average the probabilities
+        prob_avg = (prob_normal + prob_h + prob_v + prob_rot) / 4.0
+        
     return prob_avg
 
-@torch.no_grad()
+@torch.inference_mode()
 def test_tta_with_thresholds(model, loader, device, thresholds=[0.4, 0.45, 0.5, 0.55, 0.6]):
     model.eval()
     

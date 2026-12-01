@@ -77,11 +77,12 @@ class LEVIRCDDataset(Dataset):
             list_dir = os.path.join(root, "list")
             list_file = self._find_list_file(list_dir, split)
             if list_file is not None:
-                ext = self._infer_extension(pre_dir)
+                ext_img = self._infer_extension(pre_dir)
+                ext_lbl = self._infer_extension(label_dir)
                 ids = self._read_split_ids(list_file)
-                self.pre_files = [os.path.join(pre_dir, self._ensure_ext(sid, ext)) for sid in ids]
-                self.post_files = [os.path.join(post_dir, self._ensure_ext(sid, ext)) for sid in ids]
-                self.label_files = [os.path.join(label_dir, self._ensure_ext(sid, ext)) for sid in ids]
+                self.pre_files = [os.path.join(pre_dir, self._ensure_ext(sid, ext_img)) for sid in ids]
+                self.post_files = [os.path.join(post_dir, self._ensure_ext(sid, ext_img)) for sid in ids]
+                self.label_files = [os.path.join(label_dir, self._ensure_ext(sid, ext_lbl)) for sid in ids]
             else:
                 self.pre_files = self._list_images(pre_dir)
                 self.post_files = self._list_images(post_dir)
