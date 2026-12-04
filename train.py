@@ -3,6 +3,7 @@ import gc
 import math
 import os
 import sys
+import time
 
 import torch
 from tqdm import tqdm
@@ -11,7 +12,7 @@ from config import Config
 from models.model import AdaptiveScratchFormerCD
 from utils.losses import BCEDiceLoss
 from utils.metrics import MetricTracker, batch_metrics_from_logits, batch_counts_from_logits
-from utils.train_utils import get_dataloaders, set_seed
+from utils.train_utils import ModelEMA, get_dataloaders, set_seed
 
 
 @torch.no_grad()
@@ -81,6 +82,9 @@ def main():
     parser.add_argument("--lovasz_weight", type=float, default=0.5, help="Weight for Lovasz loss.")
     parser.add_argument("--batch_dice", action="store_true", help="Compute Dice loss over the whole batch instead of per-image.")
     parser.add_argument("--aux_bce_only", action="store_true", help="Use pure BCE (no Dice/Focal/Lovasz) on auxiliary deep supervision heads f2/f3.")
+    parser.add_argument("--use_ema", action="store_true", help="Enable ModelEMA shadow weights with dual Raw/EMA validation.")
+    parser.add_argument("--ema_decay", type=float, default=0.999, help="Decay rate for ModelEMA.")
+    parser.add_argument("--max_hours", type=float, default=0.0, help="Gracefully save and stop after N hours (e.g. 11.5 for Kaggle 12h limit).")
 
     args = parser.parse_args()
 
@@ -239,12 +243,19 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
 
     best_path = os.path.join(args.output_dir, f"best_seed{args.seed}.ckpt")
+    best_ema_path = os.path.join(args.output_dir, f"best_ema_seed{args.seed}.ckpt")
     last_path = os.path.join(args.output_dir, f"last_seed{args.seed}.ckpt")
     best_run_dir = os.path.join(args.output_dir, "best_runs", f"run_{log_idx}")
     os.makedirs(best_run_dir, exist_ok=True)
     best_run_path = None
+    best_ema_run_path = None
+
+    ema = ModelEMA(model, decay=args.ema_decay) if args.use_ema else None
+    if ema is not None:
+        print(f"ModelEMA enabled (decay={args.ema_decay})")
 
     best_iou = -1.0
+    best_ema_iou = -1.0
     start_epoch = 1
 
     # -------------------------
@@ -278,9 +289,21 @@ def main():
             if "scheduler_state_dict" in checkpoint:
                 scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
 
+            if "scaler_state_dict" in checkpoint:
+                scaler.load_state_dict(checkpoint["scaler_state_dict"])
+
+            if ema is not None:
+                if "ema_state" in checkpoint:
+                    ema.load_state_dict(checkpoint["ema_state"])
+                    print(f"Restored ModelEMA state (updates={ema.updates})")
+                else:
+                    ema = ModelEMA(model, decay=args.ema_decay)
+                    print("Initialized ModelEMA from resumed raw model weights")
+
             start_epoch = int(checkpoint.get("epoch", 0)) + 1
 
             best_iou = float(checkpoint.get("best_iou", -1.0))
+            best_ema_iou = float(checkpoint.get("best_ema_iou", -1.0))
 
         # -------------------------------------------------
         # CASE 2:
@@ -295,6 +318,9 @@ def main():
 
             if "optimizer" in checkpoint:
                 optimizer.load_state_dict(checkpoint["optimizer"])
+
+            if ema is not None:
+                ema = ModelEMA(model, decay=args.ema_decay)
 
             start_epoch = int(checkpoint.get("epoch", 0)) + 1
 
@@ -311,12 +337,17 @@ def main():
 
             model.load_state_dict(checkpoint)
 
+            if ema is not None:
+                ema = ModelEMA(model, decay=args.ema_decay)
+
             start_epoch = 1
 
             best_iou = -1.0
 
         print(f"Resumed from epoch {start_epoch}")
-        print(f"Best IoU so far: {best_iou:.4f}")
+        print(f"Best Raw IoU so far: {best_iou:.4f}" + (f" | Best EMA IoU so far: {best_ema_iou:.4f}" if ema is not None else ""))
+
+    train_start_time = time.time()
     # -------------------------
     # Training Loop
     # -------------------------
@@ -407,6 +438,9 @@ def main():
                     else:
                         optimizer.step()
 
+                    if ema is not None:
+                        ema.update(model)
+
                 optimizer.zero_grad(set_to_none=True)
 
             # -------------------------
@@ -432,7 +466,7 @@ def main():
             })
 
         # -------------------------
-        # Validation
+        # Validation (Raw + Optional EMA)
         # -------------------------
 
         val_tr = evaluate(
@@ -440,7 +474,19 @@ def main():
             val_loader,
             criterion,
             device,
-            desc="val"
+            desc="val-raw" if ema is not None else "val"
+        )
+
+        ema_val_tr = (
+            evaluate(
+                ema.ema,
+                val_loader,
+                criterion,
+                device,
+                desc="val-ema"
+            )
+            if ema is not None
+            else None
         )
 
         scheduler.step()
@@ -455,14 +501,28 @@ def main():
 
         lr_now = float(optimizer.param_groups[0]["lr"])
 
-        summary_str = (
-            f"epoch={epoch:03d} "
-            f"lr={lr_now:.6f} "
-            f"train(loss={train_loss:.4f}, iou={train_iou:.4f}, "
-            f"f1={train_f1:.4f}, oa={train_oa:.4f}) "
-            f"val(loss={val_loss:.4f}, iou={val_iou:.4f}, "
-            f"f1={val_f1:.4f}, oa={val_oa:.4f})"
-        )
+        if ema_val_tr is not None:
+            ema_loss, ema_iou, ema_f1, ema_oa = ema_val_tr.compute()
+            summary_str = (
+                f"epoch={epoch:03d} "
+                f"lr={lr_now:.6f} "
+                f"train(loss={train_loss:.4f}, iou={train_iou:.4f}, "
+                f"f1={train_f1:.4f}, oa={train_oa:.4f}) "
+                f"val_raw(loss={val_loss:.4f}, iou={val_iou:.4f}, "
+                f"f1={val_f1:.4f}, oa={val_oa:.4f}) "
+                f"val_ema(loss={ema_loss:.4f}, iou={ema_iou:.4f}, "
+                f"f1={ema_f1:.4f}, oa={ema_oa:.4f})"
+            )
+        else:
+            ema_loss = ema_iou = ema_f1 = ema_oa = -1.0
+            summary_str = (
+                f"epoch={epoch:03d} "
+                f"lr={lr_now:.6f} "
+                f"train(loss={train_loss:.4f}, iou={train_iou:.4f}, "
+                f"f1={train_f1:.4f}, oa={train_oa:.4f}) "
+                f"val(loss={val_loss:.4f}, iou={val_iou:.4f}, "
+                f"f1={val_f1:.4f}, oa={val_oa:.4f})"
+            )
         print(summary_str)
         with open(args.log_file_path, "a", encoding="utf-8") as f:
             f.write(summary_str + "\n")
@@ -493,34 +553,22 @@ def main():
                 optimizer.load_state_dict(ckpt_recovery["optimizer_state_dict"])
             if "scheduler_state_dict" in ckpt_recovery:
                 scheduler.load_state_dict(ckpt_recovery["scheduler_state_dict"])
+            if "scaler_state_dict" in ckpt_recovery:
+                scaler.load_state_dict(ckpt_recovery["scaler_state_dict"])
+            if ema is not None and "ema_state" in ckpt_recovery:
+                ema.load_state_dict(ckpt_recovery["ema_state"])
 
-            # Reset AMP scaler
-            if hasattr(torch, "amp"):
-                scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-            else:
-                scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+            # Reset AMP scaler if not present in recovery checkpoint
+            if "scaler_state_dict" not in ckpt_recovery:
+                if hasattr(torch, "amp"):
+                    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+                else:
+                    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
             continue
 
-        if args.stop_epoch > 0 and epoch == args.stop_epoch:
-            print(f"Stopping early at exactly epoch {epoch} as requested via --stop_epoch.")
-            break
-
         # -------------------------
-        # Save Last Checkpoint
-        # -------------------------
-
-        ckpt = {
-            "epoch": epoch,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict(),
-            "best_iou": best_iou,
-        }
-        torch.save(ckpt, last_path)
-
-        # -------------------------
-        # Save Best Checkpoint
+        # Save Best Checkpoints (before potential early/time-limit stop)
         # -------------------------
 
         if val_iou > best_iou:
@@ -532,22 +580,92 @@ def main():
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scheduler_state_dict": scheduler.state_dict(),
+                "scaler_state_dict": scaler.state_dict(),
                 "best_iou": best_iou,
+                "best_ema_iou": best_ema_iou,
             }
+            if ema is not None:
+                best_ckpt["ema_state"] = ema.state_dict()
+
             torch.save(best_ckpt, best_path)
 
             if best_run_path is not None and os.path.exists(best_run_path):
                 os.remove(best_run_path)
             best_run_path = os.path.join(
                 best_run_dir,
-                f"best_seed{args.seed}_ep{epoch:03d}_iou{best_iou:.4f}.ckpt",
+                f"best_raw_seed{args.seed}_ep{epoch:03d}_iou{best_iou:.4f}.ckpt",
             )
             torch.save(best_ckpt, best_run_path)
 
-            best_str = f"saved_best_iou={best_iou:.4f}"
+            best_str = f"saved_best_raw_iou={best_iou:.4f}" if ema is not None else f"saved_best_iou={best_iou:.4f}"
             print(best_str)
             with open(args.log_file_path, "a", encoding="utf-8") as f:
                 f.write(best_str + "\n")
+
+        if ema is not None and ema_iou > best_ema_iou:
+
+            best_ema_iou = ema_iou
+
+            # Store EMA weights directly in model_state_dict so test.py loads them transparently
+            best_ema_ckpt = {
+                "epoch": epoch,
+                "model_state_dict": ema.ema.state_dict(),
+                "raw_model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict(),
+                "scaler_state_dict": scaler.state_dict(),
+                "best_iou": best_ema_iou,
+                "best_raw_iou": best_iou,
+                "best_ema_iou": best_ema_iou,
+                "ema_state": ema.state_dict(),
+            }
+            torch.save(best_ema_ckpt, best_ema_path)
+
+            if best_ema_run_path is not None and os.path.exists(best_ema_run_path):
+                os.remove(best_ema_run_path)
+            best_ema_run_path = os.path.join(
+                best_run_dir,
+                f"best_ema_seed{args.seed}_ep{epoch:03d}_iou{best_ema_iou:.4f}.ckpt",
+            )
+            torch.save(best_ema_ckpt, best_ema_run_path)
+
+            best_ema_str = f"saved_best_ema_iou={best_ema_iou:.4f}"
+            print(best_ema_str)
+            with open(args.log_file_path, "a", encoding="utf-8") as f:
+                f.write(best_ema_str + "\n")
+
+        # -------------------------
+        # Save Last Checkpoint (Full Resume State)
+        # -------------------------
+
+        ckpt = {
+            "epoch": epoch,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
+            "best_iou": best_iou,
+            "best_ema_iou": best_ema_iou,
+        }
+        if ema is not None:
+            ckpt["ema_state"] = ema.state_dict()
+        torch.save(ckpt, last_path)
+
+        if args.stop_epoch > 0 and epoch == args.stop_epoch:
+            print(f"Stopping early at exactly epoch {epoch} as requested via --stop_epoch.")
+            break
+
+        if args.max_hours > 0.0:
+            elapsed_hours = (time.time() - train_start_time) / 3600.0
+            if elapsed_hours >= args.max_hours:
+                msg = (
+                    f"Reached --max_hours={args.max_hours:.2f}h ({elapsed_hours:.2f}h elapsed) "
+                    f"after saving epoch {epoch}. Resume with --resume {last_path}"
+                )
+                print(msg)
+                with open(args.log_file_path, "a", encoding="utf-8") as f:
+                    f.write(msg + "\n")
+                break
 
 
 if __name__ == "__main__":

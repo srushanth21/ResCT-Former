@@ -1,3 +1,4 @@
+import copy
 import os
 import random
 from typing import Optional, Tuple
@@ -17,6 +18,43 @@ def set_seed(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
+
+
+class ModelEMA:
+    """Exponential Moving Average (EMA) of model parameters and BN buffers."""
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.999) -> None:
+        self.ema = copy.deepcopy(model).eval()
+        for p in self.ema.parameters():
+            p.requires_grad_(False)
+        self.decay = float(decay)
+        self.updates = 0
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        self.updates += 1
+        d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        msd = model.state_dict()
+        for k, v in self.ema.state_dict().items():
+            if v.dtype.is_floating_point:
+                v.mul_(d).add_(msd[k].detach().to(v.device, dtype=v.dtype), alpha=1.0 - d)
+            else:
+                v.copy_(msd[k])
+
+    def state_dict(self) -> dict:
+        return {
+            "ema_state_dict": self.ema.state_dict(),
+            "decay": self.decay,
+            "updates": self.updates,
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        if "ema_state_dict" in state:
+            self.ema.load_state_dict(state["ema_state_dict"])
+        else:
+            self.ema.load_state_dict(state)
+        self.decay = float(state.get("decay", self.decay))
+        self.updates = int(state.get("updates", self.updates))
 
 
 def get_dataloaders(
