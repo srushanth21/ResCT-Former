@@ -79,6 +79,8 @@ def main():
     parser.add_argument("--dice_weight", type=float, default=1.0, help="Weight for Dice loss.")
     parser.add_argument("--focal_weight", type=float, default=0.5, help="Weight for Focal loss.")
     parser.add_argument("--lovasz_weight", type=float, default=0.5, help="Weight for Lovasz loss.")
+    parser.add_argument("--batch_dice", action="store_true", help="Compute Dice loss over the whole batch instead of per-image.")
+    parser.add_argument("--aux_bce_only", action="store_true", help="Use pure BCE (no Dice/Focal/Lovasz) on auxiliary deep supervision heads f2/f3.")
 
     args = parser.parse_args()
 
@@ -165,10 +167,12 @@ def main():
         dice_weight=args.dice_weight,
         focal_weight=args.focal_weight,
         lovasz_weight=args.lovasz_weight,
+        batch_dice=args.batch_dice,
     )
+    aux_criterion = nn.BCEWithLogitsLoss() if args.aux_bce_only else criterion
     print(
-        f"Loss weights: BCE={args.bce_weight}, Dice={args.dice_weight}, "
-        f"Focal={args.focal_weight}, Lovasz={args.lovasz_weight}, DeepSup={use_deep_supervision}"
+        f"Loss weights: BCE={args.bce_weight}, Dice={args.dice_weight} (batch={args.batch_dice}), "
+        f"Focal={args.focal_weight}, Lovasz={args.lovasz_weight}, DeepSup={use_deep_supervision}, AuxBCEOnly={args.aux_bce_only}"
     )
 
     accum_steps = max(int(args.accum_steps), 1)
@@ -236,6 +240,9 @@ def main():
 
     best_path = os.path.join(args.output_dir, f"best_seed{args.seed}.ckpt")
     last_path = os.path.join(args.output_dir, f"last_seed{args.seed}.ckpt")
+    best_run_dir = os.path.join(args.output_dir, "best_runs", f"run_{log_idx}")
+    os.makedirs(best_run_dir, exist_ok=True)
+    best_run_path = None
 
     best_iou = -1.0
     start_epoch = 1
@@ -341,8 +348,8 @@ def main():
 
                 loss_final = criterion(logits, mask)
                 if use_deep_supervision:
-                    loss_f2 = criterion(logits_f2, mask)
-                    loss_f3 = criterion(logits_f3, mask)
+                    loss_f2 = aux_criterion(logits_f2, mask)
+                    loss_f3 = aux_criterion(logits_f3, mask)
                     seg_loss = loss_final + 0.4 * loss_f3 + 0.2 * loss_f2
                 else:
                     seg_loss = loss_final
@@ -528,6 +535,14 @@ def main():
                 "best_iou": best_iou,
             }
             torch.save(best_ckpt, best_path)
+
+            if best_run_path is not None and os.path.exists(best_run_path):
+                os.remove(best_run_path)
+            best_run_path = os.path.join(
+                best_run_dir,
+                f"best_seed{args.seed}_ep{epoch:03d}_iou{best_iou:.4f}.ckpt",
+            )
+            torch.save(best_ckpt, best_run_path)
 
             best_str = f"saved_best_iou={best_iou:.4f}"
             print(best_str)

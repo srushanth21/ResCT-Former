@@ -3,7 +3,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def dice_loss_from_logits(logits: torch.Tensor, targets: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+def dice_loss_from_logits(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    eps: float = 1e-6,
+    batch_dice: bool = False,
+) -> torch.Tensor:
     # Cast to float32 to prevent FP16 overflow during summation.
     # An image is 256x256 = 65536 pixels. FP16 max value is 65504.
     # If the model predicts mostly 1s, sum() will overflow to inf in FP16!
@@ -11,10 +16,14 @@ def dice_loss_from_logits(logits: torch.Tensor, targets: torch.Tensor, eps: floa
     probs = probs.contiguous()
     targets = targets.to(torch.float32).contiguous()
 
-    intersection = (probs * targets).sum(dim=(2, 3))
-    union = probs.sum(dim=(2, 3)) + targets.sum(dim=(2, 3))
+    if batch_dice:
+        intersection = (probs * targets).sum()
+        union = probs.sum() + targets.sum()
+    else:
+        intersection = (probs * targets).sum(dim=(2, 3))
+        union = probs.sum(dim=(2, 3)) + targets.sum(dim=(2, 3))
     dice = (2.0 * intersection + eps) / (union + eps)
-    
+
     # Cast back to the original dtype (e.g. float16 if using AMP) to maintain type consistency
     return (1.0 - dice.mean()).to(logits.dtype)
 
@@ -84,7 +93,14 @@ class BCEDiceLoss(nn.Module):
     - Lovasz: directly optimizes the IoU metric.
     """
 
-    def __init__(self, bce_weight: float = 1.0, dice_weight: float = 1.0, focal_weight: float = 0.5, lovasz_weight: float = 0.5):
+    def __init__(
+        self,
+        bce_weight: float = 1.0,
+        dice_weight: float = 1.0,
+        focal_weight: float = 0.5,
+        lovasz_weight: float = 0.5,
+        batch_dice: bool = False,
+    ):
         super().__init__()
         self.bce = nn.BCEWithLogitsLoss()
         self.focal = FocalLoss(alpha=0.25, gamma=2.0)
@@ -92,14 +108,13 @@ class BCEDiceLoss(nn.Module):
         self.dice_weight = float(dice_weight)
         self.focal_weight = float(focal_weight)
         self.lovasz_weight = float(lovasz_weight)
+        self.batch_dice = bool(batch_dice)
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        bce = self.bce(logits, targets)
-        d = dice_loss_from_logits(logits, targets)
-        f = self.focal(logits, targets)
-        
-        # Calculate Lovasz loss. Using float32 to prevent overflow in sorting/cumsum
-        l = lovasz_hinge(logits.float(), targets.float())
-        
+        bce = self.bce(logits, targets) if self.bce_weight > 0 else logits.new_zeros(())
+        d = dice_loss_from_logits(logits, targets, batch_dice=self.batch_dice) if self.dice_weight > 0 else logits.new_zeros(())
+        f = self.focal(logits, targets) if self.focal_weight > 0 else logits.new_zeros(())
+        l = lovasz_hinge(logits.float(), targets.float()) if self.lovasz_weight > 0 else logits.new_zeros(())
+
         return self.bce_weight * bce + self.dice_weight * d + self.focal_weight * f + self.lovasz_weight * l
 
