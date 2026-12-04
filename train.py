@@ -169,7 +169,7 @@ def main():
         lovasz_weight=args.lovasz_weight,
         batch_dice=args.batch_dice,
     )
-    aux_criterion = nn.BCEWithLogitsLoss() if args.aux_bce_only else criterion
+    aux_criterion = torch.nn.BCEWithLogitsLoss() if args.aux_bce_only else criterion
     print(
         f"Loss weights: BCE={args.bce_weight}, Dice={args.dice_weight} (batch={args.batch_dice}), "
         f"Focal={args.focal_weight}, Lovasz={args.lovasz_weight}, DeepSup={use_deep_supervision}, AuxBCEOnly={args.aux_bce_only}"
