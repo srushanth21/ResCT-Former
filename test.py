@@ -69,6 +69,12 @@ def main():
     parser.add_argument("--ssa_reduce_ratio", type=int, default=Config().ssa_reduce_ratio)
     parser.add_argument("--ssa_max_offset", type=float, default=Config().ssa_max_offset)
     parser.add_argument("--exp_mode", type=str, default="E0", help="Ablation experiment mode: E0, E1, E2, E3, E4, E5")
+
+    parser.add_argument("--bce_weight", type=float, default=None, help="BCE loss weight (default: checkpoint loss_config or 1.0)")
+    parser.add_argument("--dice_weight", type=float, default=None, help="Dice loss weight (default: checkpoint loss_config or 1.0)")
+    parser.add_argument("--focal_weight", type=float, default=None, help="Focal loss weight (default: checkpoint loss_config or 0.5)")
+    parser.add_argument("--lovasz_weight", type=float, default=None, help="Lovasz loss weight (default: checkpoint loss_config or 0.5)")
+    parser.add_argument("--batch_dice", action="store_true", default=None, help="Compute Dice over full batch instead of per-image")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -93,10 +99,27 @@ def main():
         exp_mode=args.exp_mode,
     ).to(device)
 
-    criterion = BCEDiceLoss()
-
     ckpt = load_checkpoint(args.checkpoint, model, optimizer=None)
     print(f"loaded_checkpoint_epoch={ckpt.get('epoch', 'NA')} best_iou={ckpt.get('best_iou', 'NA')}")
+
+    loss_cfg = ckpt.get("loss_config") or {}
+    bce_weight = args.bce_weight if args.bce_weight is not None else loss_cfg.get("bce_weight", 1.0)
+    dice_weight = args.dice_weight if args.dice_weight is not None else loss_cfg.get("dice_weight", 1.0)
+    focal_weight = args.focal_weight if args.focal_weight is not None else loss_cfg.get("focal_weight", 0.5)
+    lovasz_weight = args.lovasz_weight if args.lovasz_weight is not None else loss_cfg.get("lovasz_weight", 0.5)
+    batch_dice = args.batch_dice if args.batch_dice is not None else loss_cfg.get("batch_dice", False)
+
+    criterion = BCEDiceLoss(
+        bce_weight=bce_weight,
+        dice_weight=dice_weight,
+        focal_weight=focal_weight,
+        lovasz_weight=lovasz_weight,
+        batch_dice=batch_dice,
+    )
+    print(
+        f"loss_weights(bce={bce_weight}, dice={dice_weight}, "
+        f"focal={focal_weight}, lovasz={lovasz_weight}, batch_dice={batch_dice})"
+    )
 
     tr = test(model, test_loader, criterion, device, save_vis_dir=args.save_vis_dir)
     loss, iou, f1, oa = tr.compute()
